@@ -1,7 +1,9 @@
 # Fader Bridge 1.1.2
 
-A LUNA Add-On for the Softube Console 1 Fader Mk III.
+Mix LUNA from your Softube Console 1 Fader Mk III. Fader Bridge inserts Console 1 on your tracks automatically, puts Main Out on fader 10, flips the phase in LUNA and gives you start, stop and jog on the Fader.
+
 By Jaro Plichta, Plichta Audio. Support: support@plichtaaudio.com
+
 Unofficial: not made or endorsed by Softube or Universal Audio.
 
 ![Fader Bridge window](screenshot.png)

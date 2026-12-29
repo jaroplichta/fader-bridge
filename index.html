@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Fader Bridge</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;padding:16px;background:#17181b;color:#e9e9ec;font:13px/1.45 -apple-system,"Segoe UI",sans-serif}
+h1{font-size:15px;margin:0}header{display:flex;gap:12px;align-items:baseline;margin-bottom:12px}
+#status{color:#a9adb5}#status.ok{color:#79d18b}#status.bad{color:#ff9a8a}
+#hint{color:#c3c6cd;margin:0 0 12px;max-width:70ch}
+.unit{display:grid;grid-template-columns:repeat(8,1fr);gap:6px;margin-bottom:10px}
+.s{background:#222429;border-radius:6px;padding:8px 6px;text-align:center;min-width:0;border-top:4px solid var(--c,#3a3d45)}
+.s.sel{outline:2px solid #6fb1ff}.n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.bar{height:80px;margin:8px auto;display:flex;justify-content:center;gap:4px}.bar span{width:8px;background:#101114;border-radius:4px;position:relative;overflow:hidden}
+.bar i{position:absolute;inset:0;transform-origin:bottom;transform:scaleY(0)}.pos i{background:#6fb1ff}.lvl i{background:linear-gradient(to top,#3fae5a 0 70%,#e6c25a 90%,#d44)}
+.v{font-variant-numeric:tabular-nums;color:#c3c6cd;min-height:19px}.f{height:18px;font-weight:700;font-size:12px}.m{color:#ff9a8a}.o{color:#ffd45e}
+.row{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin:12px 0}.note{color:#a9adb5;max-width:75ch;margin:0 0 12px}
+button,select{font:inherit;color:inherit;background:#2c2f36;border:1px solid #454953;border-radius:6px;padding:5px 10px}
+button:active:enabled{background:#4a5160;border-color:#6fb1ff}#message{background:#46231d;color:#ffc9bf;padding:8px 10px;border-radius:6px;margin:0 0 12px;overflow-wrap:anywhere}button:disabled{opacity:.55}:focus-visible{outline:2px solid #6fb1ff}
+textarea{width:100%;height:120px;margin-top:8px;background:#101114;color:#c3c6cd;border:1px solid #33363d;border-radius:6px;font:12px ui-monospace,Menlo,monospace;padding:8px}
+label{display:inline-flex;gap:6px;align-items:center}summary{cursor:pointer}footer{margin:16px 0 0;user-select:text}
+</style></head><body>
+<header><h1>Fader Bridge</h1><span id="status" role="status"></span></header>
+<div class="row"><label><span data-t="mode"></span> <select id="protocol"><option value="native" data-t="native"></option><option value="mcu" data-t="mcu"></option></select></label>
+<label><input type="checkbox" id="active"> <span data-t="enabled"></span></label></div>
+<p id="message" role="alert" hidden></p>
+<p id="hint"></p>
+<section id="mcu">
+<div id="units"></div>
+<div class="row"><button id="prev">◀ <span data-t="prev"></span></button><button id="next"><span data-t="next"></span> ▶</button><span id="from"></span>
+<label><span data-t="control"></span> <select id="modesel"></select></label></div>
+<div class="row"><label><span data-t="main"></span> <select id="main"><option value="end" data-t="mainEnd"></option><option value="fixed" data-t="mainFixed"></option><option value="off" data-t="mainOff"></option></select></label>
+<label><input type="checkbox" id="meters"> <span data-t="meters"></span></label></div>
+<div class="row" id="order"></div>
+</section>
+<section id="native">
+<div class="row"><button id="insert" data-t="insert"></button><label><span data-t="auto"></span> <select id="auto"><option value="off" data-t="autoOff"></option><option value="new" data-t="autoNew"></option><option value="all" data-t="autoAll"></option></select></label></div>
+<div class="row"><label><span data-t="main"></span> <select id="mainPlace"><option value="order" data-t="mainOrder"></option><option value="move" data-t="mainMove"></option><option value="every" data-t="mainEvery"></option><option value="off" data-t="mainOff"></option></select></label><label><input type="checkbox" id="phase"> <span data-t="phase"></span></label></div>
+<p class="note" id="everyHint" data-t="mainEveryHint"></p>
+</section>
+<div class="row"><label><input type="checkbox" id="buses"> <span data-t="buses"></span></label></div>
+<div class="row"><label><span data-t="transport"></span> <select id="transport"><option value="off" data-t="off"></option><option value="main" data-t="onMain"></option><option value="bus" data-t="onBus"></option></select></label></div>
+<p class="note" id="transportHint" data-t="transportHint"></p>
+<div class="row"><label><span data-t="language"></span> <select id="language"></select></label></div>
+<details><summary data-t="log"></summary><div class="row"><button id="copy" data-t="copy"></button></div><textarea id="log" readonly></textarea></details>
+<footer class="note">Fader Bridge 1.1.2 · Plichta Audio · support@plichtaaudio.com</footer>
+<script src="vendor/luna.global.js"></script><script src="i18n.js"></script><script src="logic.js"></script><script src="main.js"></script>
+</body></html>

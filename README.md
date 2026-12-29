@@ -1,4 +1,4 @@
-# Fader Bridge 1.1.2
+# Fader Bridge 1.1.3
 
 Mix LUNA from your Softube Console 1 Fader Mk III. Fader Bridge inserts Console 1 on your tracks automatically, puts Main Out on fader 10, flips the phase in LUNA and gives you start, stop and jog on the Fader.
 

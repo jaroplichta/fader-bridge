@@ -62,7 +62,7 @@
   $('log').closest('details').ontoggle = () => {
     if (!logOpen()) return;
     for (const x of remotes.values()) x.traced = {};
-    log(`Fader Bridge 1.1.2, ${set.protocol}, transport: ${set.transport}, main: ${set.mainPlace}`);
+    log(`Fader Bridge 1.1.3, ${set.protocol}, transport: ${set.transport}, main: ${set.mainPlace}`);
   };
 
   // ---- Fader units: every Console 1 Fader port, or Softube's own when there is none ----

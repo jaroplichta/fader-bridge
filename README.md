@@ -1,4 +1,4 @@
-# Fader Bridge 1.1.3
+# Fader Bridge 1.2.0
 
 Mix LUNA from your Softube Console 1 Fader Mk III. Fader Bridge inserts Console 1 on your tracks automatically, puts Main Out on fader 10, flips the phase in LUNA and gives you start, stop and jog on the Fader.
 
@@ -20,6 +20,12 @@ Unofficial: not made or endorsed by Softube or Universal Audio.
 2. In LUNA > Settings > Controllers, turn the Fader off.
 3. Open **Add Ons > Fader Bridge** and leave it running.
 
+## Updating
+
+After installing a new version, quit LUNA completely (Cmd + Q) once and open it again. LUNA can keep
+the old version running until then. If you used the transport on Main with 1.1.3 or earlier, check
+Main's pan: those versions could leave it to one side.
+
 ## Console 1 mode (10 faders, names, colors, meters)
 
 Set the Fader to Console 1 (Shift + Settings). Softube's plug-in must be on every track the Fader
@@ -29,10 +35,12 @@ controls. Fader Bridge puts it there.
   and is one undo step.
 - **Automatically** does the same for new tracks, or also whenever a session opens.
 - **Main Out > on the last fader of page 1** moves Main in LUNA's track order so that it lands on
-  fader 10. With fewer than nine other channels it comes right after the last one.
+  fader 10 and stays there when tracks are hidden, shown, added or deleted. Turn on Softube's Compact
+  Mode for this (Shift + Display Mode). With fewer than nine other channels, silent buses named EMPTY
+  hold the free places; they are hidden in LUNA and deleted when no longer needed.
 - **Main Out > on the last fader of every page** also adds a silent bus (MAIN p2, MAIN p3, ...) for
-  each further page, tied to Main's level, with the transport on it too. On a page that is not full
-  it comes right after the last track, and it has no meter. Choosing another option deletes the buses.
+  each further page, tied to Main's level, with the transport on it too. It has no
+  meter. Choosing another option deletes the buses.
 - **Shift + Solo flips the phase in LUNA** instead of in the plug-in.
 - **Transport from the Fader > on Main Out**: press Select on Main. The buttons above the red knob
   are now the transport.
@@ -41,6 +49,16 @@ controls. Fader Bridge puts it there.
     and this keeps it out of the sound. On the MAIN p2, p3 ... and TRANSPORT buses it starts at once.
   - Knob: move the playhead. Hold it at its end to keep going; let go to stop.
   - Main's own mute and pan are not available while this is on. Its pan returns to where it was.
+
+## Hidden tracks
+
+**Hiding a track in LUNA also mutes it.** It leaves the Fader, in both modes. This applies to tracks
+that are already hidden when Fader Bridge starts, too, and there is no setting for it. In Console 1 mode the plug-in
+also comes off the track, because the Fader shows every track that has it. Show the track again and
+the plug-in returns with its settings; the track is unmuted if it was not muted before you hid it.
+To close the gap a hidden track leaves on the Fader, turn on Softube's Compact Mode (Shift + Display
+Mode). The settings are kept in the project. Automation of Console 1's own parameters is not. Hidden buses
+leave the Fader but are not muted. Fader Bridge has to be running for this.
 
 ## Generic MCU mode (8 faders, no plug-in)
 

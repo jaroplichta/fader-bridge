@@ -31,16 +31,64 @@
   const copiesOf = (session) => session.buses.items.filter((b) => pageOf(b) > 1 && b.id !== session.master?.id)
     .sort((a, b) => pageOf(a) - pageOf(b));
 
+  // Silent buses that hold the free places before Main, so that Main stays on the last fader.
+  const EMPTY = /^EMPTY (\d+)$/;
+  const fillersOf = (session) => session.buses.items.filter((b) => EMPTY.test(b.name.value ?? '') && !b.isMaster)
+    .sort((a, b) => (a.order.value ?? 0) - (b.order.value ?? 0));
+
   // MCU knob ring: 1-11 steps, mode 1 draws from the centre, mode 2 from the left.
   const ring = (v, fromCentre) => ((fromCentre ? 1 : 2) << 4) | (1 + Math.round(clamp(v, 0, 1) * 10));
 
-  // Tracks and buses in LUNA's order, without the master.
+  // What LUNA lists as hidden, as a Set of ids; undefined while that is not known. The list's form is
+  // not documented, so any is taken: every text in it, and every key that is not switched off.
+  const readIds = (v) => {
+    const ids = new Set();
+    const walk = (x) => {
+      if (typeof x === 'string') {
+        if (x === 'null') return;
+        if (/^\s*[[{]/.test(x)) { try { walk(JSON.parse(x)); return; } catch { /* plain text */ } }
+        for (const s of [x, ...x.split(/[\s,;/|]+/)]) if (s) ids.add(s);
+      } else if (Array.isArray(x)) x.forEach(walk);
+      else if (x && typeof x === 'object') for (const [k, y] of Object.entries(x)) { if (y === true || y === 1) ids.add(k); else walk(y); }
+    };
+    walk(v);
+    return ids;
+  };
+  const polled = new WeakMap();      // session -> what the last read of all its windows said
+  function hiddenIds(session) {
+    const v = session.context.hiddenTracks.value;
+    const all = polled.get(session);
+    if (v === undefined && !all) return undefined;
+    return new Set([...readIds(v), ...(all ?? [])]);
+  }
+  // LUNA keeps the list per window, and does not promise to push it: ask.
+  async function pollHidden(luna, session) {
+    const path = `/sessions/${session.uid}/contexts`;
+    const { children = [] } = await luna.raw.get(path, { levels: 2, commands: false, flatvalue: true }) ?? {};
+    const lists = children.map((c) => c.properties?.hidden_tracks).filter((v) => v !== undefined);
+    if (lists.length) polled.set(session, readIds(lists)); else polled.delete(session);
+    return children;
+  }
+  // Hidden itself, or inside a hidden folder.
+  function isHidden(session, c, ids = hiddenIds(session)) {
+    if (!ids?.size || c.isMaster) return false;
+    for (let x = c, n = 0; x && n < 50; n++) {
+      if (ids.has(x.id)) return true;
+      const up = x.folderUid?.value;
+      if (up && ids.has(up)) return true;
+      x = up ? session.buses.byId(up) ?? session.tracks.byId(up) : undefined;
+    }
+    return false;
+  }
+
+  // Tracks and buses in LUNA's order, without the master and without what is hidden in LUNA.
   function channels(session, withBuses) {
+    const ids = hiddenIds(session);
     const visible = new Set(session.visibleTracks.map((t) => t.id));
-    const copies = new Set(copiesOf(session).map((b) => b.id));
+    const copies = new Set([...copiesOf(session), ...fillersOf(session)].map((b) => b.id));
     return session.channelsInOrder.filter((c) => !copies.has(c.id)).filter((c) => visible.has(c.id)
       || (withBuses && session.buses.byId(c.id) && ['aux', 'bus', 'audio'].includes(c.busType.value))
-      || isTransport(session, c));
+      || isTransport(session, c)).filter((c) => isTransport(session, c) || !isHidden(session, c, ids));
   }
 
   // Softube's Console 1. AU loads too, but gives the Fader no control of LUNA's mixer.
@@ -476,7 +524,159 @@
       }
     }
 
+    forget(c) { this.phase.get(c.id)?.release?.(); this.phase.delete(c.id); }
+
     stop() { for (const p of this.phase.values()) p.release?.(); this.phase.clear(); }
+  }
+
+  // A track hidden in LUNA is not on the Fader and makes no sound: it is muted, and in Console 1 mode
+  // the plug-in comes off, because the Fader shows every channel that has it. What was there is kept
+  // in the project and comes back when the track is shown again. Buses are never muted: a hidden
+  // reverb still belongs to the tracks one sees.
+  class Hidden {
+    constructor({ luna, console1, store, note = () => {}, arrange = async () => {} }) {
+      // `arrange(less, more)` puts Main in place for channels about to leave or join the Fader.
+      Object.assign(this, { luna, console1, store, note, arrange });
+      this.bare = new WeakSet();   // hidden channels known to have no Console 1
+      this.ready = false;       // true once every hidden and shown track is dealt with
+    }
+
+    async tick(session, native) {
+      if (this.busy) return;
+      this.busy = true;
+      try {
+        if (this.session !== session) {
+          this.session = session;
+          this.ready = false;
+          this.key = undefined;
+          this.records = session.storage.context(this.store);
+          await this.records.load().catch(() => {});       // no such context yet
+        }
+        await once(this, session.context, () => session.context.load());
+        await pollHidden(this.luna, session);
+        const ids = hiddenIds(session);
+        // This LUNA does not say: the rest of Fader Bridge goes on without it.
+        if (!ids) { this.ready = this.unknown === true; this.unknown = true; return; }
+        this.unknown = false;
+        // Hide at once, but show only when the answer comes twice: a list still loading must not
+        // bring every track back.
+        const key = `${native}:${[...ids].sort().join()}`;
+        const sure = key === this.key;
+        this.key = key;
+        if (!sure) this.ready = false;
+        const own = new Set([session.master, ...copiesOf(session), ...fillersOf(session)].map((b) => b?.id));
+        let failed;
+        // One track's trouble must not keep the others on the Fader.
+        const safe = (p) => p.catch((e) => { failed ??= e; return undefined; });
+        const leaving = [], joining = [];
+        for (const c of session.channelsInOrder) {
+          if (own.has(c.id) || isTransport(session, c) || ['click', 'count_in'].includes(c.trackType?.value)) continue;
+          const kept = this.kept(c);
+          if (isHidden(session, c, ids)) leaving.push(safe(this.hide(session, c, kept, native)));
+          else if (kept && sure) joining.push([c, kept]);
+        }
+        // Everything is saved first; then the plug-ins go and Main moves up in the same moment.
+        const cuts = (await Promise.all(leaving)).filter(Boolean);
+        const more = joining.filter(([, kept]) => kept.plugin && native).map(([c]) => c);
+        if (cuts.length || more.length) {
+          this.changed = true;
+          await Promise.all([
+            safe(this.arrange(new Set(cuts.map((x) => x.c)), new Set(more))),
+            ...cuts.map((x) => safe(x.cut())), ...joining.map(([c, kept]) => safe(this.show(session, c, kept)))]);
+        } else await Promise.all(joining.map(([c, kept]) => safe(this.show(session, c, kept))));
+        if (sure) this.ready = true;
+        if (failed) throw failed;
+      } finally { this.busy = false; }
+    }
+
+    // Kept as text: numbers inside an object come back from LUNA rounded, and the write then looks
+    // as if it had failed.
+    kept(c) {
+      const v = this.records.value(c.id, 'kept').value;
+      if (typeof v !== 'string') return v ?? undefined;
+      try { return JSON.parse(v); } catch { return undefined; }
+    }
+
+    async keep(c, value) {
+      const text = JSON.stringify(value);
+      const had = this.records.value(c.id, 'kept').value !== undefined;
+      try {
+        if (had) await this.records.set(c.id, 'kept', text); else await this.records.add(c.id, 'kept', text);
+      } catch (e) {
+        await this.records.reload({ levels: 2, commands: false, flatvalue: true }).catch(() => {});
+        if (this.records.value(c.id, 'kept').value !== text) throw e;
+      }
+    }
+
+    // Mutes the track and saves its plug-in. Resolves to { c, cut } when the plug-in is to come off.
+    async hide(session, c, kept, native) {
+      const quiet = async () => {
+        if (kept) return kept;
+        await once(this, c, () => c.loadStrip());
+        const first = { mute: c.mute.on };
+        await this.keep(c, first);
+        if (session.tracks.byId(c.id) && !first.mute) await c.mute.real.set(true);
+        this.note('trackHidden', { track: c.name.value });
+        return first;
+      };
+      // Taken off once is enough: an undo of that is the user's wish.
+      const [first, state] = await Promise.all([quiet(), native && !kept?.off ? this.read(c) : undefined]);
+      if (!state) return undefined;
+      const now = { ...first, ...state.saved };
+      await this.keep(c, now);
+      return { c, cut: async () => {
+        this.console1.forget(c);
+        await state.slot.clear();
+        await c.effects.reload();
+        await this.keep(c, { ...now, off: true });
+        this.note('hiddenOff', { track: c.name.value });
+      } };
+    }
+
+    // The plug-in's slot and all its settings, or undefined when it has none.
+    async read(c) {
+      if (!this.console1.ids) await this.console1.plugin();
+      if (this.bare.has(c) && !this.console1.slotOf(c)) return undefined;
+      await c.effects.reload();                     // LUNA does not push all of a slot's state
+      const slot = this.console1.slotOf(c);
+      if (!slot) { this.bare.add(c); return undefined; }
+      this.bare.delete(c);
+      await Promise.all([slot.reload({ commands: false, flatvalue: true }), slot.controls.reload()]);
+      const params = {};
+      for (const x of slot.params) if (typeof x.normalized.value === 'number') params[x.id] = x.normalized.value;
+      const chunk = slot.property('chunk_data').value ?? null;
+      if (!Object.keys(params).length && !chunk) {              // its settings cannot be read (yet)
+        this.note('hiddenKept', { track: c.name.value });
+        return undefined;
+      }
+      return { slot, saved: { plugin: slot.pluginId.value, slot: slot.id, power: slot.pluginPower.value !== false, params, chunk } };
+    }
+
+    async show(session, c, kept) {
+      if (kept.plugin) {
+        if (!this.console1.ids) await this.console1.plugin();
+        await once(this, c, () => c.effects.load());
+        if (!this.console1.slotOf(c)) {
+          const was = c.effects.byId(kept.slot);
+          const slot = was?.isEmpty ? was : c.effectSlots.find((e) => e.isEmpty);
+          if (!slot) { this.note('full', { names: c.name.value }); return; }
+          await this.luna.raw.post(`/sessions/${session.uid}/set_inserts`, { session_uid: session.uid, channel_uid: c.id, inserts: [{
+            insert_type: slot.id, plugin_id: kept.plugin, plugin_name: 'Console 1', ...(kept.chunk ? { chunk_data: kept.chunk } : {}), power: kept.power,
+          }] });
+          await slot.waitForPlugin(10000, kept.plugin);
+          await slot.controls.reload();
+          for (const x of slot.params) {
+            const v = kept.params[x.id];
+            if (typeof v === 'number' && Math.abs((x.normalized.value ?? -1) - v) > 1e-5) await x.normalized.set(v);
+          }
+        }
+      }
+      await once(this, c, () => c.loadStrip());
+      if (session.tracks.byId(c.id) && !kept.mute && c.mute.on) await c.mute.real.set(false);
+      await this.records.remove(c.id);
+      this.changed = true;
+      this.note('trackShown', { track: c.name.value });
+    }
   }
 
   function once(owner, node, load) {
@@ -499,9 +699,16 @@
   const PRESS_MS = 700;        // Console 1 repeats a mute it was just denied: one press, not two
   const PLAYING_SEEK_MS = 120;
 
+  const places = (c) => c.main.pans.map((p) => p.normalized.value ?? 0.5);
+  // A mix is not panned hard to one side: that is a turn of the knob left behind.
+  const centred = (h, n = h?.length) => Array.isArray(h) && h.length > 0 && h.length === n && h.every((v) => typeof v === 'number')
+    && Math.abs(h.reduce((a, b) => a + b, 0) / h.length - 0.5) < 0.4;
+
   class Remote {
-    constructor({ now = () => Date.now(), fail = () => {}, trace } = {}) {
-      Object.assign(this, { now, fail, trace });
+    // `memory` { get(channel), set(channel, home or null) } outlives this page: the pan's place is
+    // written down before the knob takes it away, so closing halfway cannot make a wrong place home.
+    constructor({ now = () => Date.now(), fail = () => {}, trace, memory } = {}) {
+      Object.assign(this, { now, fail, trace, memory });
       this.solos = new Set();
       this.traced = {};
     }
@@ -536,7 +743,9 @@
         await once(this, c, () => c.loadStrip());
         const { transport } = session;
         if (this.on !== c) {                       // what is set when this starts is not a press
-          this.start(c, transport, beat);
+          const was = await Promise.resolve(this.memory?.get(c)).catch(() => undefined);
+          if (c.name.value !== TRANSPORT && !centred(was) && !centred(places(c))) await this.recentre(c);
+          this.start(c, transport, beat, was);
           this.wasMuted = c.mute.on;
           if (c.solo.on) await c.solo.real.set(false);
         }
@@ -574,14 +783,28 @@
       } finally { this.busy = false; }
     }
 
-    start(c, transport, beat) {
+    // LUNA's own default, whatever it is for this channel.
+    async recentre(c) {
+      const before = places(c).join();
+      await Promise.all(c.main.pans.map((p) => p.resetToDefault()));
+      for (let i = 0; i < 20 && places(c).join() === before; i++) await new Promise((next) => setTimeout(next, 25));
+      if (centred(places(c))) { this.usual = places(c); return; }
+      // LUNA did not reset it: set it, or the stuck place would become home.
+      this.usual = c.main.pans.length === 2 ? [0, 1] : c.main.pans.map(() => 0.5);
+      await Promise.all(c.main.pans.map((p, i) => p.normalized.set(this.usual[i])));
+    }
+
+    start(c, transport, beat, was) {
       this.release?.();
       this.on = c;
       this.transport = transport;
       this.beat = beat;
       const pans = c.main.pans;
       // Main's pan is part of the mix: it goes back to exactly where it was.
-      this.home = pans.map((p) => (c.name.value === TRANSPORT ? 0.5 : p.normalized.value ?? 0.5));
+      const here = places(c);
+      this.usual = this.usual ?? (pans.length === 2 ? [0, 1] : pans.map(() => 0.5));
+      this.home = c.name.value === TRANSPORT ? pans.map(() => 0.5) : centred(was, pans.length) ? was : here;
+      this.saved = was !== undefined && was !== null;
       this.middle = this.home.reduce((a, b) => a + b, 0) / pans.length;
       this.pan = this.at();
       this.movedAt = this.now();
@@ -626,7 +849,8 @@
       const at = this.at();
       let by = at - this.pan;
       this.pan = at;
-      if (Math.abs(by) >= JOG_JUMP && now - this.homeAt < 500) by = 0;
+      // On its way back it is not the hand.
+      if (now - this.homeAt < 500 && (Math.abs(by) >= JOG_JUMP || Math.abs(at - this.middle) < Math.abs(at - by - this.middle))) by = 0;
       if (Math.abs(by) > 1e-4) {
         this.movedAt = now;
         this.turns.push([now, Math.abs(by)]);
@@ -634,9 +858,19 @@
       }
       this.turns = this.turns.filter(([t]) => now - t < 500);
       const pans = this.on.main.pans;
-      const touched = pans.some((p) => p.touchCount.value > 0);
-      const away = pans.some((p, i) => Math.abs((p.normalized.value ?? 0.5) - this.home[i]) > 1e-3);
+      const touched = pans.some((p) => p.touchCount.value > 0) && now - this.movedAt < HOLD_LIMIT_MS;
+      const off = (home) => pans.some((p, i) => Math.abs((p.normalized.value ?? 0.5) - home[i]) > 1e-3);
       const idle = now - this.movedAt > JOG_IDLE_MS;
+      // Reset in LUNA (a double-click on the pan): that is home from now on.
+      if (idle && !touched && now - this.homeAt > 500 && off(this.home) && !off(this.usual)) {
+        this.home = this.usual;
+        this.middle = 0.5;
+      }
+      const away = off(this.home);
+      if (away !== this.saved && (away || (idle && !touched))) {
+        this.saved = away;
+        Promise.resolve(this.memory?.set(this.on, away ? this.home : null)).catch(this.fail);
+      }
 
       const end = this.end();
       if (!end) this.holding = undefined;
@@ -689,7 +923,11 @@
       const c = this.on;
       this.release?.();
       this.release = undefined;
-      if (c && !c.disposed) await this.goHome();
+      if (c && !c.disposed) {
+        await this.goHome();
+        if (this.saved) await this.memory?.set(c, null);
+      }
+      this.saved = false;
       this.on = undefined;
     }
   }
@@ -697,25 +935,28 @@
   // Main Out on the last fader. The Fader shows the channels that hold Console 1 in LUNA's order, so
   // Main goes after the channel that would sit on the fader before it. With `every`, each further
   // page ends with a copy: a silent bus whose fader (and mute, unless that is the transport) is Main's.
+  // Where a page has too few channels, silent buses named EMPTY hold the places before Main.
   class MainPlace {
     constructor({ console1 }) { this.console1 = console1; }
 
-    async others(session) {
+    async others(session, less, more) {
       if (!this.console1.ids) await this.console1.plugin();
-      const own = new Set([session.master.id, ...copiesOf(session).map((b) => b.id)]);
+      const own = new Set([session.master, ...copiesOf(session), ...fillersOf(session)].map((b) => b.id));
       const list = [];
       for (const c of session.channelsInOrder) {
         if (own.has(c.id)) continue;
         await once(this, c, () => c.effects.load());
-        if (this.console1.slotOf(c)) list.push(c);
+        if (more?.has(c) || (this.console1.slotOf(c) && !less?.has(c))) list.push(c);
       }
       return list;
     }
 
-    // Make or delete copies until there is one for each page after the first. Resolves to the new ones.
-    async fit(session, faders, every) {
-      const others = every ? await this.others(session) : [];
-      const pages = every ? Math.max(1, Math.ceil(others.length / (faders - 1))) : 1;
+    // Make or delete copies until there is one for each page after the first, and fillers until the
+    // last page is full. Resolves to the new ones.
+    async fit(session, faders, every, fill = false) {
+      const room = faders - 1;
+      const others = every || fill ? await this.others(session) : [];
+      const pages = every ? Math.max(1, Math.ceil(others.length / room)) : 1;
       const have = copiesOf(session);
       const seen = new Set();
       for (const b of have) {
@@ -728,24 +969,58 @@
         if (typeof session.master.color.value === 'number') await b.color.set(session.master.color.value);
         made.push(b);
       }
-      return made;
+      const need = fill && others.length ? Math.max(0, pages * room - others.length) : 0;
+      const fillers = fillersOf(session);
+      const gone = fillers.slice(need);
+      for (const b of gone) await b.delete();
+      const used = new Set(fillers.slice(0, need).map((b) => Number(EMPTY.exec(b.name.value)[1])));
+      const fresh = [];
+      for (let n = 1; fresh.length + Math.min(fillers.length, need) < need; n++) {
+        if (used.has(n)) continue;
+        fresh.push(await session.newBus({ name: `EMPTY ${n}` }));
+      }
+      if (fresh.length || gone.length) await this.conceal(session, fresh, gone);
+      return [...made, ...fresh];
+    }
+
+    // Fillers are for the Fader only: hide them in LUNA. Where LUNA will not, they stay in sight.
+    async conceal(session, fresh, gone) {
+      try {
+        // Read it now: writing over an old list would bring the user's hidden tracks back.
+        const { path } = session.context;
+        const got = await this.console1.luna.raw.get(path, { children: false, commands: false, flatvalue: true });
+        let v = got?.properties?.hidden_tracks;
+        const text = typeof v === 'string';
+        if (text) v = JSON.parse(v);
+        if (v !== null && !(Array.isArray(v) && v.every((x) => typeof x === 'string'))) return;
+        const out = new Set(gone.map((b) => b.id));
+        const next = [...(v ?? []).filter((x) => !out.has(x)), ...fresh.map((b) => b.id)];
+        await session.context.property('hidden_tracks').set(text && v ? JSON.stringify(next) : next);
+      } catch { /* they stay in sight */ }
     }
 
     // Resolves to true when something moved, false when there was nothing to do.
-    async place(session, faders) {
-      const others = await this.others(session);
-      if (!others.length) return false;
+    // `less` and `more` are channels about to lose or get Console 1.
+    async place(session, faders, less, more) {
+      const real = await this.others(session, less, more);
+      if (!real.length) return false;
       let moved = false;
+      const at = (c) => session.channelsInOrder.findIndex((x) => x.id === c.id);
+      const move = async (items, after) => {
+        const plan = `${items.map((c) => c.id)}:${session.channelsInOrder.map((c) => c.id).join()}`;
+        if (this.tried === plan) return;           // LUNA would not do it the last time either
+        this.tried = plan;
+        await session.reorder(items, { after });
+        moved = true;
+      };
+      const fillers = fillersOf(session);
+      if (fillers.some((b) => at(b) < at(real.at(-1)))) await move(fillers, real.at(-1));
+      const others = [...real, ...fillersOf(session)];
       for (const [i, item] of [session.master, ...copiesOf(session)].entries()) {
         const want = Math.min((i + 1) * (faders - 1), others.length);
-        const inOrder = session.channelsInOrder;
-        const at = inOrder.findIndex((c) => c.id === item.id);
-        if (others.filter((c) => inOrder.indexOf(c) < at).length === want) continue;
-        const plan = `${item.id}:${inOrder.map((c) => c.id).join()}`;
-        if (this.tried === plan) continue;         // LUNA would not do it the last time either
-        this.tried = plan;
-        await session.reorder([item], { after: others[want - 1] });
-        moved = true;
+        const mine = at(item);
+        if (others.filter((c) => at(c) < mine).length === want) continue;
+        await move([item], others[want - 1]);
       }
       return moved;
     }
@@ -776,5 +1051,5 @@
     }
   }
 
-  globalThis.FaderBridge = { Bridge, Console1, Remote, MainPlace, copiesOf, channels, isTransport, TRANSPORT, STRIPS, DEFAULT_KEYS };
+  globalThis.FaderBridge = { Bridge, Console1, Remote, MainPlace, Hidden, hiddenIds, isHidden, pollHidden, copiesOf, fillersOf, channels, isTransport, TRANSPORT, STRIPS, DEFAULT_KEYS };
 })();

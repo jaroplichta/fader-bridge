@@ -1,6 +1,6 @@
 (async () => {
   const $ = (id) => document.getElementById(id);
-  const { Bridge, Console1, Remote, MainPlace, copiesOf, channels, isTransport, STRIPS } = FaderBridge;
+  const { Bridge, Console1, Remote, MainPlace, Hidden, isHidden, copiesOf, fillersOf, channels, isTransport, STRIPS } = FaderBridge;
   const text = FaderBridgeText;
   const ID = 'io.faderbridge.console1_fader_mk3';
   let t = text.translator(text.detect(navigator.languages));
@@ -13,7 +13,8 @@
     $('log').value = lines.join('\n');
     $('log').scrollTop = $('log').scrollHeight;
   };
-  const status = (line, cls = '') => { if ($('status').textContent !== line) $('status').textContent = line; $('status').className = cls; };
+  let retired = false;
+  const status = (line, cls = '') => { if (retired && line !== t('retired')) return; if ($('status').textContent !== line) $('status').textContent = line; $('status').className = cls; };
   // Errors also show in the window: the log is folded away.
   let hide;
   const fail = (e) => {
@@ -38,6 +39,29 @@
   if (set.mainPlace === 'link') set.mainPlace = 'move';
   const save = (key, value) => { set[key] = value; kept.set('settings', { ...set }).catch(fail); };
 
+  // One Fader Bridge at a time. After an update LUNA can still have the old page running, and two of
+  // them would pull the pan, the mute and Main in two directions. The last one started works.
+  const me = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const turnOf = luna.storage.context(`${ID}.running`);
+  const claim = () => turnOf.set('page', me).catch(fail);
+  await claim();
+  setInterval(async () => {
+    if (retired) return;
+    try {
+      const now = await turnOf.get('page');
+      if (typeof now !== 'string' || now === me) return;
+      if (Number(now.split('-')[0]) < Number(me.split('-')[0])) { claim(); return; }
+      retired = true;
+      for (const x of remotes.values()) x.release?.();
+      remotes.clear();
+      console1.stop();
+      for (const u of units) { u.stop(); u.bridge.endAll(); }
+      units = [];
+      status(t('retired'), 'bad');
+      log(t('retired'));
+    } catch { /* LUNA is away: ask again */ }
+  }, 1000);
+
   const input = new Luna.MidiInput(luna);
   const output = new Luna.SendMidi(luna);
   const shared = { units: 0, mode: 'volume', bank: 0, main: set.main, withBuses: set.withBuses, meters: set.meters };
@@ -45,12 +69,40 @@
   const console1 = new Console1({ luna, note: (key, v) => log(key === 'phase' ? t('phaseMoved', { ...v, state: v.on ? 'ON' : 'OFF' }) : t(key, v)) });
 
   const mainPlace = new MainPlace({ console1 });
+  const hidden = new Hidden({ luna, console1, store: `${ID}.hidden`, note: (key, v) => log(t(key, v)),
+    arrange: async (less, more) => {
+      if (set.protocol === 'native' && ['move', 'every'].includes(set.mainPlace)) await mainPlace.place(await luna.session(), 10 * Math.max(1, ports().length), less, more);
+    } });
   const logOpen = () => $('log').closest('details').open;
   // One transport control per channel that carries it: Main and its copies, or the TRANSPORT bus.
   const remotes = new Map();
+  // Where Main's pan belongs, kept in the project while the knob has it somewhere else.
+  const memory = {
+    writes: Promise.resolve(),
+    async store() {
+      const s = await luna.session();
+      const at = s.storage.context(`${ID}.pan`);
+      if (this.at !== at) { await at.load().catch(() => {}); this.at = at; }
+      return at;
+    },
+    async get(c) {
+      const v = (await this.store()).value(c.id, 'home').value;
+      try { return typeof v === 'string' ? JSON.parse(v) ?? undefined : undefined; } catch { return undefined; }
+    },
+    set(c, home) {       // one after another, so that the last one counts
+      this.writes = this.writes.catch(() => {}).then(async () => {
+        const at = await this.store();
+        const v = JSON.stringify(home);
+        const had = at.value(c.id, 'home').value;
+        if (had === v) return;
+        await (had === undefined ? at.add(c.id, 'home', v) : at.set(c.id, 'home', v));
+      });
+      return this.writes;
+    },
+  };
   const remoteFor = (c) => {
     if (!remotes.has(c.id)) {
-      remotes.set(c.id, new Remote({ fail, trace: (line) => { if (logOpen()) log(`${(performance.now() / 1000).toFixed(2)} ${c.name.value}: ${line}`); } }));
+      remotes.set(c.id, new Remote({ fail, memory, trace: (line) => { if (logOpen()) log(`${(performance.now() / 1000).toFixed(2)} ${c.name.value}: ${line}`); } }));
     }
     return remotes.get(c.id);
   };
@@ -62,7 +114,7 @@
   $('log').closest('details').ontoggle = () => {
     if (!logOpen()) return;
     for (const x of remotes.values()) x.traced = {};
-    log(`Fader Bridge 1.1.3, ${set.protocol}, transport: ${set.transport}, main: ${set.mainPlace}`);
+    log(`Fader Bridge 1.2.0, ${set.protocol}, transport: ${set.transport}, main: ${set.mainPlace}`);
   };
 
   // ---- Fader units: every Console 1 Fader port, or Softube's own when there is none ----
@@ -76,6 +128,7 @@
   const hex = (b) => b.toString(16).padStart(2, '0').toUpperCase();
 
   function choose() {
+    if (retired) return;
     const list = set.protocol === 'mcu' && set.active ? ports() : [];
     const key = (l) => l.map((d) => d.inputPort.path).join();
     if (key(list) === key(units.map((u) => u.device))) return;
@@ -177,18 +230,42 @@
     else if (fresh.length) insert(fresh);
   }
 
+  // Tracks hidden in LUNA leave the Fader, and come back with it.
+  let hiddenFailed = '';
+  async function followHidden(s) {
+    if (inserting || placing || hidden.busy || (s.transport.playing.value && s.transport.recordEnabled.value)) return;
+    try { await hidden.tick(s, set.protocol === 'native'); hiddenFailed = ''; if (hidden.changed) { hidden.changed = false; if (set.protocol === 'native') placeMain(s); } }
+    catch (e) { hidden.ready = true; if (hiddenFailed !== e.message) { hiddenFailed = e.message; fail(e); } }
+  }
+
   // Keep Main on the last fader of the first page as tracks come and go.
   let placing = false;
+  // Diagnostics: what the Fader should show, in order, whenever that changes.
+  let pictured = '';
+  async function picture(s, faders) {
+    const own = new Map([[s.master.id, 'MAIN'], ...copiesOf(s).map((b) => [b.id, b.name.value])]);
+    const row = [];
+    for (const c of s.channelsInOrder) {
+      if (['click', 'count_in'].includes(c.trackType?.value) || /^CUE \d+$/.test(c.name.value ?? '')) continue;
+      await c.effects.load();
+      const has = console1.ids && console1.slotOf(c);
+      row.push(`${has ? '' : '('}${own.get(c.id) ?? c.name.value}${c.folderUid.value ? '>' : ''}${c.folderMode?.value && c.folderMode.value !== 'none' ? '/' : ''}${isHidden(s, c) ? '*' : ''}${has ? '' : ')'}`);
+    }
+    const line = `Main: ${set.mainPlace}, ${faders}, at ${row.filter((x) => !x.startsWith('(')).indexOf('MAIN') + 1} | ${row.join(' ')}`;
+    if (line !== pictured) { pictured = line; log(`${new Date().toTimeString().slice(0, 8)} ${line}`); }
+  }
   async function placeMain(s) {
-    if (placing || inserting || s.transport.playing.value) return;
+    if (placing || inserting || (s.transport.playing.value && s.transport.recordEnabled.value)) return;
     const every = set.mainPlace === 'every';
-    if (!every && set.mainPlace !== 'move' && !copiesOf(s).length) return;
+    if (!every && set.mainPlace !== 'move' && !copiesOf(s).length && !fillersOf(s).length) return;
     placing = true;
     try {
       const faders = 10 * Math.max(1, ports().length);
-      const made = await mainPlace.fit(s, faders, every);
+      if (every || set.mainPlace === 'move') await mainPlace.place(s, faders);     // before the slower part
+      const made = await mainPlace.fit(s, faders, every, every || set.mainPlace === 'move');
       if (made.length) await insert(made);
       if (every || set.mainPlace === 'move') await mainPlace.place(s, faders);
+      await picture(s, faders);
       const gone = [...remotes.keys()].filter((id) => !s.buses.byId(id));
       for (const id of gone) { remotes.get(id).release?.(); remotes.delete(id); }
     } catch (e) { fail(e); }
@@ -226,7 +303,7 @@
   check('active', 'active', () => { choose(); if (!set.active) { console1.stop(); stopRemotes(); } });
   check('buses', 'withBuses', () => { shared.withBuses = set.withBuses; });
   check('meters', 'meters', () => { shared.meters = set.meters; });
-  const everyHint = () => { $('everyHint').hidden = set.mainPlace !== 'every'; };
+  const everyHint = () => { $('everyHint').hidden = set.mainPlace !== 'every'; $('compactHint').hidden = !['move', 'every'].includes(set.mainPlace); };
   pick('mainPlace', 'mainPlace', () => { mainPlace.tried = undefined; everyHint(); });
   everyHint();
   check('phase', 'phase', () => console1.stop());
@@ -256,13 +333,15 @@
 
   let failing = '', turn = 0;
   setInterval(async () => {
+    if (retired) return;
     if (luna.status.value !== 'connected') { status(t('lost'), 'bad'); each((b) => b.resend()); return; }
     if (!set.active) { status(t('off')); return; }
     try {
       const s = await luna.session();
       for (const c of transportChannels(s)) remoteFor(c).tick(s, c, Luna.TICKS_PER_BEAT).catch((e) => { if (!c.disposed) fail(e); });
+      if (turn++ % 5 === 0) followHidden(s);
       if (set.protocol === 'native') {
-        if (turn++ % 25 === 0) { autoInsert(s); placeMain(s); }
+        if (turn % 25 === 3 && hidden.ready && !hidden.busy) { autoInsert(s); placeMain(s); }
         if (set.mainPlace === 'every' && !placing) mainPlace.link(s, set.transport !== 'main').catch(fail);
         if (set.phase && !phaseBusy && !inserting) {
           phaseBusy = true;

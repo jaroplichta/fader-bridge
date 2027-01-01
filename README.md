@@ -1,4 +1,4 @@
-# Fader Bridge 1.2.0
+# Fader Bridge 1.3.0
 
 Mix LUNA from your Softube Console 1 Fader Mk III. Fader Bridge inserts Console 1 on your tracks automatically, puts Main Out on fader 10, flips the phase in LUNA and gives you start, stop and jog on the Fader.
 
@@ -18,7 +18,10 @@ Unofficial: not made or endorsed by Softube or Universal Audio.
 
 1. Download `Fader-Bridge.lunaaddon` from the latest release, double-click it and confirm in LUNA.
 2. In LUNA > Settings > Controllers, turn the Fader off.
-3. Open **Add Ons > Fader Bridge** and leave it running.
+3. Open **Add Ons > Fader Bridge** and leave its window open, also when you quit LUNA. LUNA then opens
+   it again by itself the next time, for every session. If you close the window, Fader Bridge works
+   until you quit, but does not start the next time until you open it. To get it out of the way, use
+   **Hide Floating Windows** in LUNA.
 
 ## Updating
 
@@ -47,8 +50,14 @@ controls. Fader Bridge puts it there.
   - Mute (Cancel): start, and again to stop. Leave about a second between presses.
     On Main, playback starts about half a second after the press: Console 1 repeats the mute then,
     and this keeps it out of the sound. On the MAIN p2, p3 ... and TRANSPORT buses it starts at once.
+    After a stop Main stays muted for about a second and a half, so that the end is clean. Press
+    again in that time and it starts at once.
   - Knob: move the playhead. Hold it at its end to keep going; let go to stop.
-  - Main's own mute and pan are not available while this is on. Its pan returns to where it was.
+  - Two short taps on the knob, without turning it, switch it between moving the playhead and going
+    from marker to marker. One turn then goes to the next marker, or back to the previous one.
+    **Knob** in the window turns the taps off and keeps it on one of the two.
+  - Main's own mute and pan are not available while this is on. Its pan always
+    returns to the middle.
 
 ## Hidden tracks
 

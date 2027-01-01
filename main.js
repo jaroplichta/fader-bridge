@@ -33,7 +33,7 @@
 
   // LUNA keeps these across updates of the Add-On, which web storage may not survive.
   const kept = luna.storage.context(ID);
-  const defaults = { protocol: 'native', active: true, main: 'end', mainPlace: 'order', transport: 'off', withBuses: true, meters: true, auto: 'off', phase: true, language: '', order: [] };
+  const defaults = { protocol: 'native', active: true, main: 'end', mainPlace: 'order', transport: 'off', knobMode: 'tap', knob: 'jog', withBuses: true, meters: true, auto: 'off', phase: true, language: '', order: [] };
   const set = { ...defaults };
   try { Object.assign(set, await kept.get('settings')); } catch (e) { fail(e); }
   if (set.mainPlace === 'link') set.mainPlace = 'move';
@@ -76,35 +76,31 @@
   const logOpen = () => $('log').closest('details').open;
   // One transport control per channel that carries it: Main and its copies, or the TRANSPORT bus.
   const remotes = new Map();
-  // Where Main's pan belongs, kept in the project while the knob has it somewhere else.
-  const memory = {
-    writes: Promise.resolve(),
-    async store() {
-      const s = await luna.session();
-      const at = s.storage.context(`${ID}.pan`);
-      if (this.at !== at) { await at.load().catch(() => {}); this.at = at; }
-      return at;
-    },
-    async get(c) {
-      const v = (await this.store()).value(c.id, 'home').value;
-      try { return typeof v === 'string' ? JSON.parse(v) ?? undefined : undefined; } catch { return undefined; }
-    },
-    set(c, home) {       // one after another, so that the last one counts
-      this.writes = this.writes.catch(() => {}).then(async () => {
-        const at = await this.store();
-        const v = JSON.stringify(home);
-        const had = at.value(c.id, 'home').value;
-        if (had === v) return;
-        await (had === undefined ? at.add(c.id, 'home', v) : at.set(c.id, 'home', v));
-      });
-      return this.writes;
-    },
+  // The last things that happened there, also while the log is closed: rare faults are over before
+  // anyone can open it.
+  const recent = [];
+  const trace = (line) => {
+    const full = `${new Date().toTimeString().slice(0, 8)}.${String(Date.now() % 1000).padStart(3, '0')} ${line}`;
+    if (logOpen()) log(full); else { recent.push(full); if (recent.length > 250) recent.shift(); }
   };
   const remoteFor = (c) => {
     if (!remotes.has(c.id)) {
-      remotes.set(c.id, new Remote({ fail, memory, trace: (line) => { if (logOpen()) log(`${(performance.now() / 1000).toFixed(2)} ${c.name.value}: ${line}`); } }));
+      remotes.set(c.id, new Remote({ fail, knob: knobDoes, tapped: switchKnob, trace: (line) => trace(`${c.name.value}: ${line}`) }));
     }
     return remotes.get(c.id);
+  };
+  // What the knob does: always the same, or, with 'tap', what two taps on it chose last.
+  const knobDoes = () => (set.knobMode === 'tap' ? set.knob : set.knobMode);
+  const knobText = () => t(knobDoes() === 'marker' ? 'knobMarker' : 'knobJog');
+  const drawKnob = () => {
+    $('knobNow').textContent = set.knobMode === 'tap' ? t('knobNow', { what: knobText() }) : '';
+    $('knobHint').hidden = set.transport === 'off' || knobDoes() !== 'marker';
+  };
+  const switchKnob = () => {
+    if (set.knobMode !== 'tap') return;
+    save('knob', set.knob === 'marker' ? 'jog' : 'marker');
+    drawKnob();
+    log(`${t('knob')}: ${knobText()}`);
   };
   const stopRemotes = () => { for (const x of remotes.values()) x.stop().catch(fail); remotes.clear(); };
   const transportBus = new Remote();
@@ -113,8 +109,9 @@
 
   $('log').closest('details').ontoggle = () => {
     if (!logOpen()) return;
+    for (const line of recent.splice(0)) log(line);
     for (const x of remotes.values()) x.traced = {};
-    log(`Fader Bridge 1.2.0, ${set.protocol}, transport: ${set.transport}, main: ${set.mainPlace}`);
+    log(`Fader Bridge 1.3.0, ${set.protocol}, transport: ${set.transport}, knob: ${set.knobMode} ${knobDoes()}, main: ${set.mainPlace}`);
   };
 
   // ---- Fader units: every Console 1 Fader port, or Softube's own when there is none ----
@@ -286,6 +283,7 @@
     $('log').setAttribute('aria-label', t('log'));
     drawOrder();
     layout();
+    drawKnob();
   }
   function layout() {
     $('mcu').hidden = set.protocol !== 'mcu';
@@ -318,8 +316,10 @@
       if (set.protocol === 'native') await insert([bus]);
     } catch (e) { fail(e); }
   };
-  pick('transport', 'transport', () => { $('transportHint').hidden = set.transport === 'off'; stopRemotes(); makeBus(); });
-  $('transportHint').hidden = set.transport === 'off';
+  const transportHint = () => { $('transportHint').hidden = $('knobRow').hidden = set.transport === 'off'; drawKnob(); };
+  pick('transport', 'transport', () => { transportHint(); stopRemotes(); makeBus(); });
+  pick('knob', 'knobMode', drawKnob);
+  transportHint();
 
   $('copy').onclick = async () => {
     $('log').focus();

@@ -23,6 +23,7 @@ label{display:inline-flex;gap:6px;align-items:center}summary{cursor:pointer}foot
 <label><input type="checkbox" id="active"> <span data-t="enabled"></span></label></div>
 <p id="message" role="alert" hidden></p>
 <p id="hint"></p>
+<p class="note" data-t="keepOpen"></p>
 <section id="mcu">
 <div id="units"></div>
 <div class="row"><button id="prev">◀ <span data-t="prev"></span></button><button id="next"><span data-t="next"></span> ▶</button><span id="from"></span>
@@ -40,8 +41,10 @@ label{display:inline-flex;gap:6px;align-items:center}summary{cursor:pointer}foot
 <div class="row"><label><input type="checkbox" id="buses"> <span data-t="buses"></span></label></div>
 <div class="row"><label><span data-t="transport"></span> <select id="transport"><option value="off" data-t="off"></option><option value="main" data-t="onMain"></option><option value="bus" data-t="onBus"></option></select></label></div>
 <p class="note" id="transportHint" data-t="transportHint"></p>
+<div class="row" id="knobRow"><label><span data-t="knob"></span> <select id="knob"><option value="tap" data-t="knobTap"></option><option value="jog" data-t="onlyJog"></option><option value="marker" data-t="onlyMarker"></option></select></label><span id="knobNow" role="status"></span></div>
+<p class="note" id="knobHint" data-t="knobHint"></p>
 <div class="row"><label><span data-t="language"></span> <select id="language"></select></label></div>
 <details><summary data-t="log"></summary><div class="row"><button id="copy" data-t="copy"></button></div><textarea id="log" readonly></textarea></details>
-<footer class="note">Fader Bridge 1.2.0 · Plichta Audio · support@plichtaaudio.com</footer>
+<footer class="note">Fader Bridge 1.3.0 · Plichta Audio · support@plichtaaudio.com</footer>
 <script src="vendor/luna.global.js"></script><script src="i18n.js"></script><script src="logic.js"></script><script src="main.js"></script>
 </body></html>

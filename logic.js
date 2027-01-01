@@ -698,17 +698,23 @@
   const HOLD_LIMIT_MS = 30000;
   const PRESS_MS = 700;        // Console 1 repeats a mute it was just denied: one press, not two
   const PLAYING_SEEK_MS = 120;
+  const LATE_MS = 1500;        // the repeat can take this long the first time
+  const ECHO_MS = 400;         // and it can come several times in a row
+  const TOUCH_LIMIT_MS = 2000;
+  const TAP_MS = 400;          // a touch this short is a tap
+  const TAPS_MS = 800;         // and two within this are one signal
+  const QUIET_MS = 1500;       // Main stays muted this long after a stop
+  const MARKER_TURN = 0.02;    // this much of the pan's travel is a turn to the next marker
 
   const places = (c) => c.main.pans.map((p) => p.normalized.value ?? 0.5);
-  // A mix is not panned hard to one side: that is a turn of the knob left behind.
-  const centred = (h, n = h?.length) => Array.isArray(h) && h.length > 0 && h.length === n && h.every((v) => typeof v === 'number')
-    && Math.abs(h.reduce((a, b) => a + b, 0) / h.length - 0.5) < 0.4;
+  // In the middle, whatever the stereo width.
+  const centred = (h) => h.length > 0 && Math.abs(h.reduce((a, b) => a + b, 0) / h.length - 0.5) < 2e-3;
 
   class Remote {
-    // `memory` { get(channel), set(channel, home or null) } outlives this page: the pan's place is
-    // written down before the knob takes it away, so closing halfway cannot make a wrong place home.
-    constructor({ now = () => Date.now(), fail = () => {}, trace, memory } = {}) {
-      Object.assign(this, { now, fail, trace, memory });
+    // `tapped()` is called when the knob is tapped twice without turning it.
+    // `knob()` says what the knob does: 'jog' moves the playhead, 'marker' steps from marker to marker.
+    constructor({ now = () => Date.now(), fail = () => {}, trace, knob = () => 'jog', tapped = () => {} } = {}) {
+      Object.assign(this, { now, fail, trace, knob, tapped });
       this.solos = new Set();
       this.traced = {};
     }
@@ -742,11 +748,13 @@
       try {
         await once(this, c, () => c.loadStrip());
         const { transport } = session;
+        this.session = session;
         if (this.on !== c) {                       // what is set when this starts is not a press
-          const was = await Promise.resolve(this.memory?.get(c)).catch(() => undefined);
-          if (c.name.value !== TRANSPORT && !centred(was) && !centred(places(c))) await this.recentre(c);
-          this.start(c, transport, beat, was);
-          this.wasMuted = c.mute.on;
+          const before = c.mute.on;
+          if (!centred(places(c))) await this.recentre(c);
+          this.start(c, transport, beat);
+          this.wasMuted = before;                  // a press that came during these lines still counts
+          this.mutedBefore = before;
           if (c.solo.on) await c.solo.real.set(false);
         }
         this.note(c);
@@ -758,29 +766,66 @@
         } else {
           this.solos = new Set(session.channelsInOrder.filter((x) => x.solo?.on).map((x) => x.id));
         }
-        if (!c.mute.on) this.wasMuted = false;
-        else if (!this.wasMuted) {
-          const press = this.now() - (this.pressedAt ?? -Infinity) > PRESS_MS;
-          if (press) this.pressedAt = this.now();
-          const stop = press && transport.playing.value;
-          if (stop) await transport.stop();        // first, so that no sound comes back in between
-          else if (!press) this.echoed = true;
-          await c.mute.real.set(false);
-          if (press && !stop) {
-            // Main is heard: a repeated mute after the start would be a gap in the music. So wait for
-            // it (about half a second) and start then. On a silent bus nobody hears it: start now.
-            if (c.isMaster) { this.echoed = false; this.starting = this.now(); }
-            else await transport.play();
+        if (this.quiet !== undefined) {
+          // Main stays muted after a stop until the last of the sound is gone: letting it back at once
+          // gives a click, and another when Console 1 repeats the mute.
+          const since = this.now() - this.quiet;
+          if (!c.mute.on && since > 250) {         // pressed again meanwhile: start
+            this.quiet = undefined;
+            this.pressedAt = this.now();
+            if (!transport.playing.value) await transport.play();
+          } else if (transport.playing.value || since > QUIET_MS) {
+            this.quiet = undefined;
+            this.pressedAt = this.now();           // a repeat of the mute after this is no press
+            await c.mute.real.set(false);
           }
+        } else if (!c.mute.on) {
+          // Muted since before this began: the press that lifts the mute is a start like any other.
+          if (this.wasMuted && this.mutedBefore && !transport.playing.value) {
+            this.pressedAt = this.now();
+            this.begin(c);
+          }
+          this.wasMuted = this.mutedBefore = false;
+          this.down = false;
+        } else if (!this.wasMuted) {
+          // A new press only if the mute was off in between: Console 1 may refuse to let go at first.
+          const press = !this.down && !this.repeating();
+          this.down = true;
+          if (press) {
+            this.pressedAt = this.now();
+            this.late = false;
+            if (transport.playing.value) {
+              if (c.isMaster) this.quiet = this.now();
+              await transport.stop();              // first, so that no sound comes back in between
+            } else this.begin(c);
+          } else this.echo();
+          if (this.quiet === undefined) await c.mute.real.set(false).catch((e) => this.trace?.(`unmute refused: ${e.message}`));
         }
         if (this.starting !== undefined) {
+          const waited = this.now() - this.starting;
           if (transport.playing.value) this.starting = undefined;          // started some other way
-          else if (!c.mute.on && (this.echoed || this.now() - this.starting > PRESS_MS)) {
+          else if (!c.isMaster || (!c.mute.on && (this.echoed || waited > PRESS_MS)) || waited > LATE_MS) {
             this.starting = undefined;
+            this.late = c.isMaster && !this.echoed;                        // the repeat is still to come
             await transport.play();
           }
         }
       } finally { this.busy = false; }
+    }
+
+    // Is a mute now Console 1 repeating itself rather than the hand?
+    repeating() {
+      const now = this.now();
+      return now - (this.pressedAt ?? -Infinity) <= (this.late ? LATE_MS : PRESS_MS) || now - (this.echoAt ?? -Infinity) <= ECHO_MS;
+    }
+
+    echo() { this.echoed = true; this.echoAt = this.now(); }
+
+    // Main is heard: a repeated mute after the start would be a gap in the music. So wait for it
+    // (about half a second) and start then. On a silent bus nobody hears it: start now.
+    begin(c) {
+      this.echoed = false;
+      this.starting = this.now();
     }
 
     // LUNA's own default, whatever it is for this channel.
@@ -788,24 +833,18 @@
       const before = places(c).join();
       await Promise.all(c.main.pans.map((p) => p.resetToDefault()));
       for (let i = 0; i < 20 && places(c).join() === before; i++) await new Promise((next) => setTimeout(next, 25));
-      if (centred(places(c))) { this.usual = places(c); return; }
-      // LUNA did not reset it: set it, or the stuck place would become home.
-      this.usual = c.main.pans.length === 2 ? [0, 1] : c.main.pans.map(() => 0.5);
-      await Promise.all(c.main.pans.map((p, i) => p.normalized.set(this.usual[i])));
     }
 
-    start(c, transport, beat, was) {
+    start(c, transport, beat) {
       this.release?.();
       this.on = c;
       this.transport = transport;
       this.beat = beat;
       const pans = c.main.pans;
-      // Main's pan is part of the mix: it goes back to exactly where it was.
+      // Home is the middle, never a place to one side: whatever is found there is a turn of the knob.
       const here = places(c);
-      this.usual = this.usual ?? (pans.length === 2 ? [0, 1] : pans.map(() => 0.5));
-      this.home = c.name.value === TRANSPORT ? pans.map(() => 0.5) : centred(was, pans.length) ? was : here;
-      this.saved = was !== undefined && was !== null;
-      this.middle = this.home.reduce((a, b) => a + b, 0) / pans.length;
+      this.home = centred(here) ? here : pans.length === 2 ? [0, 1] : pans.map(() => 0.5);
+      this.middle = 0.5;
       this.pan = this.at();
       this.movedAt = this.now();
       this.homeAt = -Infinity;
@@ -815,14 +854,32 @@
       this.target = undefined;
       // On every push rather than every tick: the playhead follows the hand.
       const stops = pans.map((p) => p.normalized.onChange(() => this.jog()));
+      this.touchedAt = this.tapAt = undefined;
+      for (const p of pans) stops.push(p.touchCount.onChange(() => this.tap()));
       // Console 1 repeats a mute about half a second later. Undo it at once, or it is a gap in the sound.
       stops.push(c.mute.real.onChange(() => {
-        if (c.mute.on && !this.wasMuted && !this.busy && this.now() - (this.pressedAt ?? -Infinity) <= PRESS_MS) {
-          this.echoed = true;
+        if (c.mute.on && !this.wasMuted && !this.busy && this.repeating()) {
+          this.echo();
           c.mute.real.set(false).catch(this.fail);
         }
       }));
-      this.release = () => stops.forEach((stop) => stop());
+      this.release = () => {
+        stops.forEach((stop) => stop());
+        if (this.quiet !== undefined && !c.disposed) c.mute.real.set(false).catch(this.fail);
+        this.quiet = undefined;
+      };
+    }
+
+    // The Fader's buttons send nothing in Console 1 mode, but LUNA tells when the knob is touched.
+    tap() {
+      const now = this.now();
+      const down = this.on.main.pans.some((p) => p.touchCount.value > 0);
+      if (down === (this.touchedAt !== undefined)) return;
+      if (down) { this.touchedAt = now; return; }
+      const short = now - this.touchedAt < TAP_MS && this.movedAt < this.touchedAt;
+      this.touchedAt = undefined;
+      if (!short) { this.tapAt = undefined; return; }
+      if (now - (this.tapAt ?? -Infinity) < TAPS_MS) { this.tapAt = undefined; this.tapped(); } else this.tapAt = now;
     }
 
     at() {
@@ -854,25 +911,21 @@
       if (Math.abs(by) > 1e-4) {
         this.movedAt = now;
         this.turns.push([now, Math.abs(by)]);
-        this.move(by * JOG_BEATS);
+        if (this.knob() === 'marker') this.step(by);
+        else this.move(by * JOG_BEATS);
       }
       this.turns = this.turns.filter(([t]) => now - t < 500);
       const pans = this.on.main.pans;
-      const touched = pans.some((p) => p.touchCount.value > 0) && now - this.movedAt < HOLD_LIMIT_MS;
-      const off = (home) => pans.some((p, i) => Math.abs((p.normalized.value ?? 0.5) - home[i]) > 1e-3);
+      const end = this.knob() === 'marker' ? 0 : this.end();
+      // LUNA can miss that the hand has left. Only at the end of the travel is a still hand expected.
+      const touched = pans.some((p) => p.touchCount.value > 0) && now - this.movedAt < (end ? HOLD_LIMIT_MS : TOUCH_LIMIT_MS);
       const idle = now - this.movedAt > JOG_IDLE_MS;
-      // Reset in LUNA (a double-click on the pan): that is home from now on.
-      if (idle && !touched && now - this.homeAt > 500 && off(this.home) && !off(this.usual)) {
-        this.home = this.usual;
-        this.middle = 0.5;
-      }
-      const away = off(this.home);
-      if (away !== this.saved && (away || (idle && !touched))) {
-        this.saved = away;
-        Promise.resolve(this.memory?.set(this.on, away ? this.home : null)).catch(this.fail);
-      }
+      if (idle) { this.turned = 0; this.stepped = false; }
+      // Reset in LUNA (a double-click on the pan), or another width: that is home from now on.
+      const here = places(this.on);
+      if (idle && !touched && now - this.homeAt > 500 && centred(here)) this.home = here;
+      const away = here.some((v, i) => Math.abs(v - this.home[i]) > 1e-3);
 
-      const end = this.end();
       if (!end) this.holding = undefined;
       else if (!this.holding) {
         const speed = this.turns.reduce((a, [, d]) => a + d, 0) * 2 * JOG_BEATS;
@@ -890,6 +943,22 @@
         this.homeAt = now;
         this.goHome().catch(this.fail);
       }
+    }
+
+    // One turn, one marker, however far the turn goes. A short rest makes the next movement a new turn.
+    step(by) {
+      this.turned = (this.turned ?? 0) + by;
+      const t = this.transport;
+      if (this.stepped || Math.abs(this.turned) < MARKER_TURN || (t.playing.value && t.recordEnabled.value)) return;
+      this.stepped = true;
+      const all = [...new Set(this.session.markers.items.map((m) => m.location.value).filter((v) => typeof v === 'number'))].sort((a, b) => a - b);
+      const here = this.target ?? t.tick;
+      // Playing, the marker just passed is behind by now: back means the one before it.
+      const to = this.turned > 0 ? all.find((v) => v > here + 1) : all.findLast((v) => v < here - (t.playing.value ? this.beat : 1)) ?? (all.length ? 0 : undefined);
+      this.trace?.(`marker ${this.turned > 0 ? 'next' : 'previous'}: ${to === undefined ? 'none' : (to / this.beat).toFixed(2)} of ${all.length}`);
+      if (to === undefined) return;
+      this.target = to;
+      this.seek();
     }
 
     move(beats) {
@@ -925,9 +994,7 @@
       this.release = undefined;
       if (c && !c.disposed) {
         await this.goHome();
-        if (this.saved) await this.memory?.set(c, null);
       }
-      this.saved = false;
       this.on = undefined;
     }
   }
